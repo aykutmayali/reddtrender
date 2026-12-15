@@ -1,6 +1,7 @@
 """
 ReddTrender - Reddit API istemcisi
 OAuth2 Script App kimlik doğrulaması ile Reddit API'ye bağlanır.
+Kimlik bilgileri yoksa public JSON endpointlerine otomatik düşer.
 Rate limit takibi ve otomatik bekleme mekanizması içerir.
 """
 
@@ -8,28 +9,53 @@ import time
 import requests
 import config
 
+PUBLIC_BASE_URL = "https://www.reddit.com"
+PUBLIC_USER_AGENT = "python:reddtrender:v1.0.0 (public-json-fallback)"
+PUBLIC_REQUEST_DELAY = 2.0
+
+_PLACEHOLDER_VALUES = frozenset({
+    "", "your_client_id_here", "your_client_secret_here",
+    "your_username_here", "your_password_here",
+})
+
+
+def _has_credentials():
+    """Return True when real OAuth2 credentials are configured."""
+    return (
+        config.CLIENT_ID not in _PLACEHOLDER_VALUES
+        and config.CLIENT_SECRET not in _PLACEHOLDER_VALUES
+    )
+
 
 class RedditClient:
-    """Reddit OAuth2 API istemcisi."""
+    """Reddit API istemcisi — OAuth2 veya public JSON modu."""
 
     def __init__(self):
         self.access_token = None
         self.token_expires_at = 0
         self.session = requests.Session()
+        self.public_mode = False
+        self._last_request_time = 0.0
+
+        if _has_credentials():
+            self._init_oauth()
+        else:
+            self._init_public()
+
+    def _init_oauth(self):
+        """OAuth2 kimlik doğrulaması ile başlat."""
         self._authenticate()
+
+    def _init_public(self):
+        """Public JSON modu ile başlat — kimlik gerekmez."""
+        self.public_mode = True
+        self.session.headers.update({"User-Agent": PUBLIC_USER_AGENT})
 
     def _authenticate(self):
         """
         Script App tipi için OAuth2 password grant akışı ile kimlik doğrulaması.
         Reddit Responsible Builder Policy gereği user-agent zorunludur.
         """
-        if not config.CLIENT_ID or config.CLIENT_ID == "your_client_id_here":
-            raise ValueError(
-                "Reddit API kimlik bilgileri yapılandırılmamış!\n"
-                "Lütfen .env dosyasını oluşturun ve bilgilerinizi girin.\n"
-                "Detaylar için README.md dosyasına bakın."
-            )
-
         auth = requests.auth.HTTPBasicAuth(config.CLIENT_ID, config.CLIENT_SECRET)
         headers = {"User-Agent": config.USER_AGENT}
 
@@ -91,20 +117,30 @@ class RedditClient:
                 )
                 time.sleep(wait_time)
 
+    def _public_delay(self):
+        """Enforce minimum delay between public-mode requests."""
+        elapsed = time.time() - self._last_request_time
+        if elapsed < PUBLIC_REQUEST_DELAY:
+            time.sleep(PUBLIC_REQUEST_DELAY - elapsed)
+
     def _get(self, endpoint, params=None):
         """
         Rate limit kontrolü ile GET isteği gönder.
         429 hatasında exponential backoff uygular.
         """
-        self._ensure_token()
-
         if params is None:
             params = {}
 
-        url = f"{config.BASE_URL}{endpoint}"
+        if self.public_mode:
+            self._public_delay()
+            url = f"{PUBLIC_BASE_URL}{endpoint}.json"
+        else:
+            self._ensure_token()
+            url = f"{config.BASE_URL}{endpoint}"
 
         for attempt in range(3):
             response = self.session.get(url, params=params)
+            self._last_request_time = time.time()
 
             if response.status_code == 429:
                 wait = (2 ** attempt) * 5
@@ -112,11 +148,13 @@ class RedditClient:
                 time.sleep(wait)
                 continue
 
-            if response.status_code == 401:
+            if not self.public_mode and response.status_code == 401:
                 self._authenticate()
                 response = self.session.get(url, params=params)
 
-            self._check_rate_limit(response)
+            if not self.public_mode:
+                self._check_rate_limit(response)
+
             return response
 
         raise ConnectionError("Maksimum yeniden deneme sayısına ulaşıldı (429).")
@@ -158,6 +196,9 @@ class RedditClient:
 
     def get_best(self, limit=None):
         """Kimliği doğrulanmış kullanıcı için en iyi gönderileri getir."""
+        if self.public_mode:
+            print("  ⚠️ /best endpoint'i kimlik doğrulaması gerektirir. Boş liste döndürülüyor.")
+            return []
         limit = limit or config.DEFAULT_LIMIT
         response = self._get("/best", {"limit": limit})
         if response.status_code == 200:

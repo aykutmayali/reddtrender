@@ -24,7 +24,7 @@ from rich.columns import Columns
 from rich.text import Text
 from rich import box
 
-from reddit_client import RedditClient
+from reddit_client import RedditClient, _has_credentials
 from trends import TrendAnalyzer
 from storage import TrendStore
 from trend_radar import TrendRadarService
@@ -858,6 +858,12 @@ def main():
     args = parser.parse_args()
 
     print_banner()
+
+    if not _has_credentials():
+        console.print(
+            "[bold yellow]⚠️ API anahtarı bulunamadı, public JSON modu kullanılıyor. "
+            "Rate limit: ~30 istek/dk[/bold yellow]\n"
+        )
 
     try:
         limit = args.limit or config.DEFAULT_LIMIT
