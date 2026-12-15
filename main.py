@@ -30,6 +30,7 @@ from storage import TrendStore
 from trend_radar import TrendRadarService
 from analytics_dashboard import SubredditAnalyticsDashboard
 from opportunity_radar import OPPORTUNITY_CATEGORIES, OpportunityRadarService
+from karma_radar import KarmaRadarService
 import config
 
 
@@ -675,6 +676,108 @@ def show_opportunity_radar(
     return report
 
 
+def create_karma_opportunity_table(opportunities, title="Karma Radar"):
+    """Yorum fırsatları için tablo oluştur."""
+    table = Table(
+        title=title,
+        box=box.ROUNDED,
+        show_lines=True,
+        header_style="bold cyan",
+        title_style="bold",
+        padding=(0, 1),
+    )
+    table.add_column("#", style="dim", width=3, justify="right")
+    table.add_column("Subreddit", style="magenta", width=14)
+    table.add_column("Başlık", style="white", min_width=25, max_width=50)
+    table.add_column("Yaş", style="dim", width=7, justify="right")
+    table.add_column("Skor", style="green", width=7, justify="right")
+    table.add_column("Yorum", style="yellow", width=7, justify="right")
+    table.add_column("Fırsat", style="bold red", width=8, justify="right")
+    table.add_column("Öneri", style="cyan", min_width=20, max_width=36)
+
+    for i, opp in enumerate(opportunities, 1):
+        title_text = opp["title"][:48] + ("..." if len(opp["title"]) > 48 else "")
+        age_label = f"{opp['age_hours']:.0f}sa" if opp["age_hours"] < 24 else f"{opp['age_hours'] / 24:.0f}g"
+        angle = opp["suggested_angles"][0] if opp["suggested_angles"] else ""
+
+        table.add_row(
+            str(i),
+            opp["subreddit"],
+            title_text,
+            age_label,
+            format_score(opp["score"]),
+            format_score(opp["num_comments"]),
+            f"{opp['opportunity_score']:.1f}",
+            angle,
+        )
+
+    return table
+
+
+def show_karma_radar(snapshot_id=None, limit=None, subreddits=None):
+    """Son snapshot verilerinden yorum karma fırsatlarını göster."""
+    limit = limit or 20
+    service = KarmaRadarService(
+        target_subreddits=subreddits,
+    )
+    report = service.find_comment_opportunities(
+        snapshot_id=snapshot_id,
+        top_n=limit,
+    )
+
+    snapshot = report["snapshot"]
+    summary = Text()
+    summary.append("Snapshot: ", style="bold")
+    summary.append(f"#{snapshot['id']} ({snapshot['created_at']})\n", style="cyan")
+    summary.append("Hedef: ", style="bold")
+    summary.append("Karma büyütme fırsatları\n", style="green")
+    summary.append("Fırsat sayısı: ", style="bold")
+    summary.append(str(len(report["opportunities"])), style="yellow")
+    console.print(Panel(summary, title="Karma Radar", border_style="blue", padding=(1, 2)))
+    console.print()
+
+    if not report["opportunities"]:
+        console.print("[yellow]Bu snapshot için yorum fırsatı bulunamadı.[/yellow]")
+        return report
+
+    console.print(create_karma_opportunity_table(report["opportunities"]))
+    return report
+
+
+def collect_karma_snapshot(subreddits=None, limit=None):
+    """Karma hedef subredditlerden snapshot al ve fırsatları göster."""
+    from karma_radar import KARMA_TARGET_SUBREDDITS
+
+    limit = limit or config.DEFAULT_LIMIT
+    if subreddits:
+        sub_list = subreddits
+    else:
+        sub_list = []
+        for group in KARMA_TARGET_SUBREDDITS.values():
+            sub_list.extend(group)
+
+    console.print("[bold cyan]📡 Karma hedef subredditlerden snapshot alınıyor...[/bold cyan]\n")
+    client = RedditClient()
+    service = TrendRadarService(client=client)
+    result = service.collect_snapshot(
+        subreddits=sub_list,
+        limit=limit,
+        label="karma-radar",
+    )
+
+    snapshot = result["snapshot"]
+    info = Text()
+    info.append("Snapshot ID: ", style="bold")
+    info.append(f"#{snapshot['id']}\n", style="cyan")
+    info.append("Zaman: ", style="bold")
+    info.append(f"{snapshot['created_at']}\n", style="green")
+    info.append("Gönderi: ", style="bold")
+    info.append(f"{snapshot['post_count']}\n", style="yellow")
+    console.print(Panel(info, title="Karma Snapshot Kaydedildi", border_style="green", padding=(1, 2)))
+
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="ReddTrender - Reddit Trend Analizi Uygulaması",
@@ -696,6 +799,8 @@ def main():
   python main.py --snapshot --radar --export markdown
   python main.py --dashboard              HTML analytics dashboard üret
   python main.py --opportunities          Uygulama fırsatlarını skorla
+  python main.py --karma-radar            Yorum karma fırsatlarını göster
+  python main.py --karma-snapshot         Karma hedef subredditlerden snapshot al
         """,
     )
 
@@ -746,6 +851,9 @@ def main():
         help="Trend Radar raporunu dosyaya aktar",
     )
     parser.add_argument("--output", type=str, help="Export çıktı dosyası")
+    parser.add_argument("--karma-radar", action="store_true", help="Yorum karma fırsatlarını göster")
+    parser.add_argument("--karma-snapshot", action="store_true", help="Karma hedef subredditlerden snapshot al ve fırsatları göster")
+    parser.add_argument("--karma-subreddits", type=str, help="Karma radar hedef subredditler (virgülle ayır)")
 
     args = parser.parse_args()
 
@@ -786,6 +894,22 @@ def main():
                     export_format=args.opportunity_export,
                     output_path=args.opportunity_output,
                 )
+        elif args.karma_snapshot:
+            karma_subs = parse_csv_arg(args.karma_subreddits)
+            result = collect_karma_snapshot(subreddits=karma_subs, limit=limit)
+            console.print()
+            show_karma_radar(
+                snapshot_id=result["snapshot"]["id"],
+                limit=limit,
+                subreddits=karma_subs,
+            )
+        elif args.karma_radar:
+            karma_subs = parse_csv_arg(args.karma_subreddits)
+            show_karma_radar(
+                snapshot_id=args.snapshot_id,
+                limit=limit,
+                subreddits=karma_subs,
+            )
         elif args.dashboard or args.dashboard_output:
             export_dashboard(
                 snapshot_id=args.snapshot_id,
